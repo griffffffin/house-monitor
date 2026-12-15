@@ -88,6 +88,11 @@ SITE_BLACKLIST: list[tuple[str, str, tuple[str, ...]]] = [
     # their address ("Freizeitgelände der FKK Sportliga-Linz"), so the club's
     # name stands in for the street.
     ("4072", "Sportliga", ()),
+    # A campsite in 3162 (the owner's request). Its ads give only the
+    # postcode and the town, so the postcode with the words its units' titles
+    # use. OSM shows no other campsite or allotment area in 3162, so the
+    # village's other ads stay.
+    ("3162", "", ("mobilheim", "camping", "kleingarten")),
 ]
 
 # Listings we skip but do NOT persist to the JSON database — if a "reserved"
