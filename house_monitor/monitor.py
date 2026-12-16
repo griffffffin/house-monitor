@@ -37,6 +37,7 @@ from .logging_setup import NOTICE, _fmt_count, log_notice
 # itself doesn't use them — only the scrapers do.
 from .models import Listing, decode_utf8_or_latin1, parse_de_price  # noqa: F401
 from .scrapers import (
+    AlleImmobilienScraper,
     BazarScraper,
     DerStandardScraper,
     DibeoScraper,
@@ -89,6 +90,7 @@ SCRAPER_SUMMARY_LABELS = {
     "HegerRealScraper": ("HegerReal", "listings"),
     "HeuteScraper": ("Heute.at", "listings"),
     "LystioScraper": ("Lystio", "listings"),
+    "AlleImmobilienScraper": ("AlleImmobilien", "listings"),
 }
 
 # Listing.source (the raw, per-scraper value, e.g. "sonnberger.at") ->
@@ -118,6 +120,7 @@ SOURCE_DISPLAY_NAMES = {
     "hegerreal.at": "HegerReal",
     "heute.at": "Heute.at",
     "lystio.at": "Lystio",
+    "alleimmobilien.at": "AlleImmobilien",
 }
 
 
@@ -814,6 +817,7 @@ class HouseMonitor:
             HegerRealScraper(self.session),
             HeuteScraper(self.session),
             LystioScraper(self.session),
+            AlleImmobilienScraper(self.session),
         ]
 
         await self._load_db()

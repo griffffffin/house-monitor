@@ -20,6 +20,7 @@ from .sonnberger import SonnbergerScraper
 from .hegerreal import HegerRealScraper
 from .heute import HeuteScraper
 from .lystio import LystioScraper
+from .alleimmobilien import AlleImmobilienScraper
 
 __all__ = [
     "ImmoScout24Scraper",
@@ -44,4 +45,5 @@ __all__ = [
     "HegerRealScraper",
     "HeuteScraper",
     "LystioScraper",
+    "AlleImmobilienScraper",
 ]

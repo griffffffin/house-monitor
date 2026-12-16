@@ -37,6 +37,7 @@ import aiohttp
 
 from house_monitor.monitor import SCRAPER_SUMMARY_LABELS
 from house_monitor.scrapers import (
+    AlleImmobilienScraper,
     BazarScraper,
     DerStandardScraper,
     DibeoScraper,
@@ -115,6 +116,7 @@ async def main():
             HegerRealScraper(session),
             HeuteScraper(session),
             LystioScraper(session),
+            AlleImmobilienScraper(session),
         ]
 
         print(f"Running {len(scrapers)} scrapers live, no filters applied by this script...\n")

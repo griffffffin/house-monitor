@@ -1051,6 +1051,171 @@ class TestLystioApiParsing:
         assert scraper.coverage == (2, 2)
 
 
+class TestAlleImmobilienApiParsing:
+    """alleimmobilien.at's search API (POST https://api.alleimmobilien.at/search/propileya)."""
+
+    DATA = {
+        "numFound": 4,
+        "objects": [
+            {
+                "id": -1000001,
+                "title": "Ferienhaus am Teich ",
+                "slug": "Ferienhaus-am-Teich",
+                "postcode": "9999",
+                "place": "Musterstadt",
+                "address": "Musterweg ",
+                "prices": {"sellPrice": "28.000 €", "sellPriceNumeric": 28000.0},
+            },
+            {
+                # Positive ids exist too; most ads give no street.
+                "id": 1000002,
+                "title": "Mobilheim auf Pachtgrund",
+                "slug": "Mobilheim-auf-Pachtgrund",
+                "postcode": "8888",
+                "place": "Nachbarort",
+                "address": None,
+                "prices": {"sellPriceNumeric": 15000.0},
+            },
+            {
+                "id": -1000003,
+                "title": "Musterhaus",
+                "slug": "Musterhaus",
+                "postcode": None,
+                "place": "Anderswo",
+                "prices": {"sellPrice": "Preis auf Anfrage", "sellPriceNumeric": None},
+            },
+            {"title": "no id"},
+        ],
+    }
+
+    def test_extracts_id_title_url_price_location(self, hm):
+        cards = hm.AlleImmobilienScraper(session=None)._parse_items(self.DATA)
+        assert cards == [
+            (
+                "alle_-1000001",
+                "Ferienhaus am Teich",
+                "https://alleimmobilien.at/housing/Ferienhaus-am-Teich__-1000001",
+                28000.0,
+                "9999 Musterstadt, Musterweg",
+            ),
+            (
+                "alle_1000002",
+                "Mobilheim auf Pachtgrund",
+                "https://alleimmobilien.at/housing/Mobilheim-auf-Pachtgrund__1000002",
+                15000.0,
+                "8888 Nachbarort",
+            ),
+            (
+                "alle_-1000003",
+                "Musterhaus",
+                "https://alleimmobilien.at/housing/Musterhaus__-1000003",
+                0.0,  # "Preis auf Anfrage": dropped by fetch_listings
+                "Anderswo",
+            ),
+        ]
+
+    def test_searches_houses_and_special_objects_without_the_equipment_filter(self):
+        from house_monitor.config import (
+            ALLEIMMOBILIEN_PROBE_SEARCH,
+            ALLEIMMOBILIEN_SEARCH,
+            EUR_PRICE_FROM,
+            EUR_PRICE_TO,
+        )
+
+        assert ALLEIMMOBILIEN_SEARCH["categories"] == ["8", "47"]  # Haus, Sonderobjekt
+        assert ALLEIMMOBILIEN_SEARCH["countries"] == ["AT"]
+        assert ALLEIMMOBILIEN_SEARCH["offerType"] == "SELL"
+        assert (ALLEIMMOBILIEN_SEARCH["priceFrom"], ALLEIMMOBILIEN_SEARCH["priceTo"]) == (
+            EUR_PRICE_FROM,
+            EUR_PRICE_TO,
+        )
+        # The page's equipment checkboxes keep only ads whose broker ticked a
+        # chosen feature — most tick none.
+        assert not ALLEIMMOBILIEN_SEARCH.get("customEquips")
+        # The probe is the same search without the price range.
+        assert "priceFrom" not in ALLEIMMOBILIEN_PROBE_SEARCH
+        assert "priceTo" not in ALLEIMMOBILIEN_PROBE_SEARCH
+        assert {
+            **ALLEIMMOBILIEN_PROBE_SEARCH,
+            "priceFrom": EUR_PRICE_FROM,
+            "priceTo": EUR_PRICE_TO,
+        } == ALLEIMMOBILIEN_SEARCH
+
+    class _ApiSession:
+        """Answers each search with the page `pages[index]` (or an empty one)."""
+
+        # post() takes the body as `json`, which shadows the module there.
+        _dumps = staticmethod(json.dumps)
+
+        def __init__(self, pages, num_found):
+            self.pages = pages
+            self.num_found = num_found
+            self.bodies = []
+
+        def post(self, url, json=None, **kwargs):
+            self.bodies.append(json)
+            index = json["currentPageIndex"]
+            objects = self.pages[index] if index < len(self.pages) else []
+            body = {"objects": objects}
+            if self.num_found is not None:
+                body["numFound"] = self.num_found
+            return _FakeResponse(body=self._dumps(body))
+
+    @staticmethod
+    def _item(n, price=30000.0):
+        return {
+            "id": -n,
+            "title": f"Haus {n}",
+            "slug": f"Haus-{n}",
+            "postcode": "9999",
+            "place": "Musterstadt",
+            "prices": {"sellPriceNumeric": price},
+        }
+
+    def test_pages_until_the_sites_total(self, hm, monkeypatch):
+        from house_monitor.scrapers import alleimmobilien
+
+        monkeypatch.setattr(alleimmobilien, "ALLEIMMOBILIEN_PAGE_SIZE", 2)
+        session = self._ApiSession(
+            [[self._item(1), self._item(2, price=None)], [self._item(3, price=99_000_000.0)]],
+            num_found=3,
+        )
+        scraper = hm.AlleImmobilienScraper(session=session)
+        listings = asyncio.run(scraper.fetch_listings())
+        assert [body["currentPageIndex"] for body in session.bodies] == [0, 1]  # 0-indexed
+        assert all(body["itemsPerPage"] == 2 for body in session.bodies)
+        assert session.bodies[0]["categories"] == ["8", "47"]
+        # Unpriced and out-of-range items are dropped; the address comes along.
+        assert [(listing.id, listing.location) for listing in listings] == [
+            ("alle_-1", "9999 Musterstadt")
+        ]
+        assert listings[0].source == "alleimmobilien.at"
+        assert scraper.coverage == (3, 3)  # (received, the site's own total)
+        assert scraper.incomplete is False
+
+    def test_a_short_page_is_the_last(self, hm, monkeypatch):
+        from house_monitor.scrapers import alleimmobilien
+
+        monkeypatch.setattr(alleimmobilien, "ALLEIMMOBILIEN_PAGE_SIZE", 2)
+        # The total says more, but a short page means the end.
+        session = self._ApiSession([[self._item(1)]], num_found=5)
+        scraper = hm.AlleImmobilienScraper(session=session)
+        asyncio.run(scraper.fetch_listings())
+        assert [body["currentPageIndex"] for body in session.bodies] == [0]
+        assert scraper.coverage == (1, 5)  # reported to the daily coverage check
+
+    def test_a_page_with_nothing_new_ends_the_loop(self, hm, monkeypatch):
+        from house_monitor.scrapers import alleimmobilien
+
+        monkeypatch.setattr(alleimmobilien, "ALLEIMMOBILIEN_PAGE_SIZE", 2)
+        # A server that ignores the page index and gives no total.
+        full = [self._item(1), self._item(2)]
+        session = self._ApiSession([full, full, full, full], num_found=None)
+        listings = asyncio.run(hm.AlleImmobilienScraper(session=session).fetch_listings())
+        assert [body["currentPageIndex"] for body in session.bodies] == [0, 1]
+        assert [listing.id for listing in listings] == ["alle_-1", "alle_-2"]
+
+
 class TestHegerRealCardParsing:
     # Mirrors the real hegerreal.at (Justimmo) list markup: a div.realty-wrapper
     # per listing, title in h3 > a (href="/objekt/<id>?from=..."), and a
@@ -1868,7 +2033,7 @@ class TestSiteBlacklist:
         monkeypatch.setattr(hm, "SITE_BLACKLIST", [("9999", "Musterweg", ())])
         for location in (
             "9999 Musterstadt, 22. Bezirk, Musterweg",  # willhaben
-            "9999 Musterstadt, Musterweg",  # Lystio, Immodirekt
+            "9999 Musterstadt, Musterweg",  # Lystio, AlleImmobilien, Immodirekt
             "Musterweg, 9999 Musterstadt",  # ImmoScout24, Immobilien.net
             "9999 Musterstadt , MUSTERWEG 5",  # DerStandard
         ):
@@ -1952,6 +2117,7 @@ def test_all_scrapers_are_constructible(hm):
         hm.HegerRealScraper,
         hm.HeuteScraper,
         hm.LystioScraper,
+        hm.AlleImmobilienScraper,
     ]
     for cls in scraper_classes:
         assert cls(session=None) is not None

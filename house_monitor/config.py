@@ -42,8 +42,8 @@ BLACKLIST_UNLESS = [
 
 # Sites skipped by their ADDRESS, not their title: (postcode, street,
 # title words), matched against the address that willhaben, Lystio,
-# ImmoScout24, Immodirekt, Immobilien.net, DerStandard and Heute.at show on
-# their cards (Listing.location) — the postcode as a whole number, the street
+# AlleImmobilien, ImmoScout24, Immodirekt, Immobilien.net, DerStandard and
+# Heute.at show on their cards (Listing.location) — the postcode as a whole number, the street
 # as a case-insensitive substring ("" = the whole postcode). Title words
 # narrow an entry to ads whose title names one of them (case-insensitive
 # substrings; () = any title), for a site whose ads give no street: the
@@ -245,6 +245,33 @@ LYSTIO_FILTER = {
 }
 LYSTIO_PAGE_SIZE = 100
 LYSTIO_PROBE_FILTER = {k: v for k, v in LYSTIO_FILTER.items() if k != "rent"}
+
+# used by: AlleImmobilienScraper
+ALLEIMMOBILIEN_BASE_URL = "https://alleimmobilien.at"
+# The search API the site's /housing page calls ("propileya" is the site's
+# own name in that path); the server-rendered page ignores the price, so only
+# the API can be filtered.
+ALLEIMMOBILIEN_API_URL = "https://api.alleimmobilien.at/search/propileya"
+# categories: 8 = Haus, 47 = Sonderobjekt (mobile homes and press houses are
+# filed there too) — the owner's pick. Deliberately without the page's
+# equipment checkboxes (equipmentValue → "customEquips"): they keep only the
+# ads whose broker ticked at least one of the chosen features, and most
+# brokers tick none (2026-12-16: 42 of the 840 ads in the price range).
+# countries AT: without it, ads abroad come along. Cheapest first, so the
+# pages don't shift between requests.
+ALLEIMMOBILIEN_SEARCH = {
+    "countries": ["AT"],
+    "offerType": "SELL",
+    "categories": ["8", "47"],
+    "priceFrom": EUR_PRICE_FROM,
+    "priceTo": EUR_PRICE_TO,
+    "sorting": "PRICE_ASC",
+    "project": False,
+}
+ALLEIMMOBILIEN_PAGE_SIZE = 100  # the API's maximum (more → HTTP 400)
+ALLEIMMOBILIEN_PROBE_SEARCH = {
+    k: v for k, v in ALLEIMMOBILIEN_SEARCH.items() if k not in ("priceFrom", "priceTo")
+}
 
 # used by: HegerRealScraper
 HEGERREAL_BASE_URL = "https://www.hegerreal.at"
