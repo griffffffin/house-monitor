@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 from dataclasses import asdict
@@ -62,6 +63,10 @@ from .scrapers import (
     WohnnetScraper,
 )
 from .startup import StatePaths
+
+# The signal that asks a waiting monitor to start its run at once
+# (scripts/run-now sends it to the service with `systemctl kill`).
+RUN_NOW_SIGNAL = signal.SIGUSR1
 
 # Per-scraper display name + unit for the final, alphabetically sorted
 # console summary in run() (the "listings" group first, then "ads", each
@@ -789,11 +794,35 @@ class HouseMonitor:
             timeout=aiohttp.ClientTimeout(total=30),
         )
 
+    def _request_run_now(self) -> None:
+        """RUN_NOW_SIGNAL's handler: ends the wait for the run hour. A signal
+        during a run (its same-day retries included) is ignored, not kept for
+        later — the run it asked for is under way."""
+        if self._in_run:
+            log_notice(f"{RUN_NOW_SIGNAL.name}: a run is already under way, ignored.")
+            return
+        self._run_requested.set()
+
+    async def _wait_for_next_run(self) -> None:
+        """Waits until DAILY_RUN_HOUR, or until RUN_NOW_SIGNAL asks for a run
+        at once."""
+        wait = self._seconds_until_daily_run()
+        logging.info(f"Waiting {wait / 3600:.2f} hours until next run...")
+        try:
+            await asyncio.wait_for(self._run_requested.wait(), timeout=wait)
+        except TimeoutError:
+            return
+        log_notice(f"{RUN_NOW_SIGNAL.name}: run requested, starting it now.")
+
     async def run(self, run_now: bool = False):
         """The monitoring loop: a daily run at DAILY_RUN_HOUR, forever.
         `run_now` (main's -n/--now) starts the first run at once instead of
-        waiting for the run hour; the runs after it keep to the schedule."""
+        waiting for the run hour, and so does RUN_NOW_SIGNAL during a wait
+        (scripts/run-now); the runs after them keep to the schedule."""
         log_notice("Monitor has started.")
+        self._in_run = False
+        self._run_requested = asyncio.Event()
+        asyncio.get_running_loop().add_signal_handler(RUN_NOW_SIGNAL, self._request_run_now)
 
         self.session = self._new_session()
 
@@ -832,10 +861,10 @@ class HouseMonitor:
                     skip_wait = False
                     logging.info("--now: the first run starts immediately.")
                 else:
-                    wait = self._seconds_until_daily_run()
-                    logging.info(f"Waiting {wait / 3600:.2f} hours until next run...")
-                    await asyncio.sleep(wait)
+                    await self._wait_for_next_run()
 
+                self._run_requested.clear()
+                self._in_run = True
                 failed: List[Any] = []
                 try:
                     failed = await self._daily_run(scrapers)
@@ -849,6 +878,7 @@ class HouseMonitor:
                         f"a napi futás hibával leállt ({health.format_error(e)})"
                     )
                     await self._end_of_day_check(scrapers, failed, check_sources=False)
+                self._in_run = False
 
         except asyncio.CancelledError:
             log_notice("Monitor cancelled.")

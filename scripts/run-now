@@ -1,0 +1,44 @@
+#!/bin/sh
+# Starts the house-monitor service's run at once. On the Pi, by hand:
+#
+#     /opt/house-monitor/scripts/run-now
+#
+# It sends the running service RUN_NOW_SIGNAL (house_monitor/monitor.py)
+# with `sudo systemctl kill` (sudo asks for the password), so the run uses
+# the service's own state, mail settings and sandbox, and nothing restarts;
+# the runs after it keep to the daily schedule. Then it shows the service
+# log from that moment on: Ctrl-C stops only the showing, the run goes on.
+# A request during a run (its same-day retries included) is ignored, and the
+# log says so.
+#
+# Not the same as `python3 -m house_monitor.main --now` started by hand:
+# that is a development run on the project root's state, where there is no
+# seen-DB, so it would take every ad for new.
+set -eu
+
+unit=house-monitor
+signal=SIGUSR1
+signal_bit=$((1 << 9)) # SIGUSR1 = 10 on Linux; bit n-1 of /proc's SigCgt mask
+log=/var/log/house-monitor/service.log
+
+pid=$(systemctl show --property=MainPID --value "$unit")
+if [ "${pid:-0}" -eq 0 ]; then
+    echo "$unit is not running (start it with: sudo systemctl start $unit)." >&2
+    exit 1
+fi
+
+# Send it only to a monitor that catches the signal: the default action would
+# kill one started before run-now existed, or one still starting up.
+caught=$(sed -n 's/^SigCgt:[[:space:]]*//p' "/proc/$pid/status")
+if [ $((0x${caught:-0} & signal_bit)) -eq 0 ]; then
+    echo "The running $unit can't take the request: it started before run-now" >&2
+    echo "existed, or it is just starting. Restart it once with" >&2
+    echo "    sudo systemctl restart $unit" >&2
+    echo "or wait a few seconds and try again." >&2
+    exit 1
+fi
+
+start=$(stat -c %s "$log")
+sudo systemctl kill --kill-whom=main --signal="$signal" "$unit"
+echo "Run requested. The service log follows; Ctrl-C stops showing it, not the run."
+exec tail -c +"$((start + 1))" -f "$log"

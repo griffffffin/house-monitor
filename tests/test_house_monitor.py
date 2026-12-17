@@ -12,10 +12,12 @@ hand-built HTML/data fixtures.
 """
 
 import asyncio
+import contextlib
 import errno
 import fcntl
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -3314,51 +3316,166 @@ class TestNowOption:
         (monitor,) = stub_monitor
         assert monitor.run_now is now
 
+    def test_main_ignores_the_run_now_signal_until_the_loop_takes_it(
+        self, service_env, stub_monitor, monkeypatch
+    ):
+        # SIG_DFL would kill a monitor signalled while it is still starting.
+        installed = []
+        monkeypatch.setattr(_main.signal, "signal", lambda *args: installed.append(args))
+        assert _main.main([]) == 0
+        assert (signal.SIGUSR1, signal.SIG_IGN) in installed
+
+
+def _run_loop(hm, monkeypatch, *, run_now, wait, on_wait=None, on_run=None, timeout=5.0):
+    """Runs HouseMonitor.run() with everything around the loop stubbed: each
+    wait for the run hour is `wait` seconds long, `on_wait(n)` is called as
+    the n-th wait begins and `on_run(n)` is awaited in the n-th daily run; the
+    third run ends the loop, and so does `timeout` (a cancelled run() ends as
+    on SIGTERM). Returns what happened, in order."""
+    events = []
+    monitor = _new_monitor(hm)
+
+    class _Session:
+        async def close(self):
+            events.append("closed")
+
+    async def _nothing(*args, **kwargs):
+        pass
+
+    def _seconds_until_daily_run():
+        events.append("wait")
+        if on_wait:
+            on_wait(events.count("wait"))
+        return wait
+
+    async def _daily_run(scrapers):
+        events.append("run")
+        runs = events.count("run")
+        if on_run:
+            await on_run(runs)
+        if runs == 3:
+            raise asyncio.CancelledError  # ends the endless loop
+        return []
+
+    monkeypatch.setattr(monitor, "_new_session", lambda: _Session())
+    monkeypatch.setattr(monitor, "_load_db", _nothing)
+    monkeypatch.setattr(monitor, "_save_db", _nothing)
+    monkeypatch.setattr(monitor, "_end_of_day_check", _nothing)
+    monkeypatch.setattr(monitor, "_seconds_until_daily_run", _seconds_until_daily_run)
+    monkeypatch.setattr(monitor, "_daily_run", _daily_run)
+    asyncio.run(asyncio.wait_for(monitor.run(run_now=run_now), timeout))
+    return events
+
+
+def _send_run_now_signal():
+    os.kill(os.getpid(), signal.SIGUSR1)
+
+
+class TestRunNowSchedule:
+    def test_without_now_every_run_waits_for_the_run_hour(self, hm, monkeypatch):
+        events = _run_loop(hm, monkeypatch, run_now=False, wait=0.01)
+        assert events == ["wait", "run", "wait", "run", "wait", "run", "closed"]
+
+    def test_with_now_the_first_run_starts_at_once_then_the_schedule_holds(self, hm, monkeypatch):
+        events = _run_loop(hm, monkeypatch, run_now=True, wait=0.01)
+        assert events == ["run", "wait", "run", "wait", "run", "closed"]
+
+    def test_the_wait_for_the_run_hour_holds(self, hm, monkeypatch):
+        events = _run_loop(hm, monkeypatch, run_now=False, wait=3600, timeout=0.5)
+        assert events == ["wait", "closed"]
+
+
+class TestRunNowSignal:
+    def test_the_monitor_takes_sigusr1(self, hm):
+        assert hm.RUN_NOW_SIGNAL == signal.SIGUSR1  # scripts/run-now sends this one
+
+    def test_it_ends_the_wait_and_the_next_wait_holds(self, hm, monkeypatch, caplog):
+        caplog.set_level(hm.NOTICE)
+
+        def on_wait(n):
+            if n == 1:
+                asyncio.get_running_loop().call_later(0.05, _send_run_now_signal)
+
+        events = _run_loop(hm, monkeypatch, run_now=False, wait=3600, on_wait=on_wait, timeout=1)
+        assert events == ["wait", "run", "wait", "closed"]
+        assert "SIGUSR1: run requested, starting it now." in caplog.text
+
+    def test_it_is_ignored_during_a_run_not_kept_for_later(self, hm, monkeypatch, caplog):
+        caplog.set_level(hm.NOTICE)
+
+        async def on_run(n):
+            if n == 1:
+                _send_run_now_signal()
+                await asyncio.sleep(0.05)  # the handler runs meanwhile
+
+        events = _run_loop(hm, monkeypatch, run_now=True, wait=3600, on_run=on_run, timeout=1)
+        assert events == ["run", "wait", "closed"]
+        assert "a run is already under way, ignored" in caplog.text
+
+
+class TestRunNowScript:
+    """scripts/run-now, with systemctl, sudo, stat and tail replaced by stubs
+    on PATH: it must signal only a running service that catches the signal."""
+
+    SCRIPT = Path(PROJECT_ROOT) / "scripts" / "run-now"
+
+    @pytest.fixture
+    def stubs(self, tmp_path):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        calls = tmp_path / "calls"
+        for name, body in {
+            "systemctl": 'echo "$FAKE_MAIN_PID"',
+            "sudo": f'echo "sudo $*" >> {calls}',
+            "stat": "echo 1000",
+            "tail": f'echo "tail $*" >> {calls}',
+        }.items():
+            (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+            (bin_dir / name).chmod(0o755)
+
+        def run(pid):
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FAKE_MAIN_PID=str(pid))
+            result = subprocess.run(
+                [str(self.SCRIPT)], env=env, capture_output=True, text=True, timeout=30
+            )
+            made = calls.read_text().splitlines() if calls.exists() else []
+            return result, made
+
+        return run
+
     @staticmethod
-    def _loop_events(hm, monkeypatch, run_now):
-        """Runs HouseMonitor.run() for two daily runs, everything around the
-        loop stubbed; returns what happened in order."""
-        events = []
-        monitor = _new_monitor(hm)
+    @contextlib.contextmanager
+    def _process(catches_sigusr1):
+        code = "import signal, sys, time\n"
+        if catches_sigusr1:
+            code += "signal.signal(signal.SIGUSR1, lambda *a: None)\n"
+        code += "print('ready', flush=True)\ntime.sleep(60)\n"
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        try:
+            assert proc.stdout.readline() == "ready\n"
+            yield proc.pid
+        finally:
+            proc.kill()
+            proc.wait()
 
-        class _Session:
-            async def close(self):
-                events.append("closed")
+    def test_it_signals_a_service_that_catches_it_then_follows_the_log(self, stubs):
+        with self._process(catches_sigusr1=True) as pid:
+            result, calls = stubs(pid)
+        assert result.returncode == 0, result.stderr
+        assert calls == [
+            "sudo systemctl kill --kill-whom=main --signal=SIGUSR1 house-monitor",
+            "tail -c +1001 -f /var/log/house-monitor/service.log",
+        ]
 
-        async def _nothing(*args, **kwargs):
-            pass
+    def test_it_never_signals_a_service_that_would_die_of_it(self, stubs):
+        with self._process(catches_sigusr1=False) as pid:
+            result, calls = stubs(pid)
+        assert result.returncode == 1
+        assert calls == []
+        assert "sudo systemctl restart house-monitor" in result.stderr
 
-        async def _daily_run(scrapers):
-            events.append("run")
-            if events.count("run") == 2:
-                raise asyncio.CancelledError  # ends the endless loop
-            return []
-
-        def _seconds_until_daily_run():
-            events.append("wait")
-            return 12345.0
-
-        real_sleep = asyncio.sleep
-
-        async def _sleep(delay, *args, **kwargs):
-            if delay == 12345.0:
-                events.append("slept")
-            await real_sleep(0)
-
-        monkeypatch.setattr(monitor, "_new_session", lambda: _Session())
-        monkeypatch.setattr(monitor, "_load_db", _nothing)
-        monkeypatch.setattr(monitor, "_save_db", _nothing)
-        monkeypatch.setattr(monitor, "_end_of_day_check", _nothing)
-        monkeypatch.setattr(monitor, "_daily_run", _daily_run)
-        monkeypatch.setattr(monitor, "_seconds_until_daily_run", _seconds_until_daily_run)
-        monkeypatch.setattr(hm.asyncio, "sleep", _sleep)
-        asyncio.run(monitor.run(run_now=run_now))
-        return events
-
-    def test_without_it_every_run_waits_for_the_run_hour(self, hm, monkeypatch):
-        events = self._loop_events(hm, monkeypatch, run_now=False)
-        assert events == ["wait", "slept", "run", "wait", "slept", "run", "closed"]
-
-    def test_with_it_the_first_run_starts_at_once_then_the_schedule_holds(self, hm, monkeypatch):
-        events = self._loop_events(hm, monkeypatch, run_now=True)
-        assert events == ["run", "wait", "slept", "run", "closed"]
+    def test_it_never_signals_a_stopped_service(self, stubs):
+        result, calls = stubs(0)
+        assert result.returncode == 1
+        assert calls == []
+        assert "not running" in result.stderr

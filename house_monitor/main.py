@@ -5,6 +5,10 @@ lock and starts HouseMonitor.
     python3 -m house_monitor.main --now    # the same, but the first run starts at once (-n)
     python3 -m house_monitor.main --check  # only the startup checks
 
+A monitor started by hand (no INVOCATION_ID) is a development run on the
+project root's state, --now or not. To start the SERVICE's run at once, on the Pi:
+scripts/run-now (sends the running monitor RUN_NOW_SIGNAL, see monitor.py).
+
 Exit codes: 0 — `--check` passed (the monitor itself never returns); 1 —
 another monitor holds the lock; 78 (EX_CONFIG) — a configuration error: no
 usable state directory, a lock file that can't be opened, missing mail
@@ -18,7 +22,7 @@ import signal
 import sys
 from typing import List, Optional
 
-from .monitor import HouseMonitor
+from .monitor import RUN_NOW_SIGNAL, HouseMonitor
 from .startup import (
     EX_CONFIG,
     AlreadyRunning,
@@ -88,6 +92,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
+    # Until run() takes RUN_NOW_SIGNAL over, its default action would kill
+    # the monitor. scripts/run-now sends it only once it is caught.
+    signal.signal(RUN_NOW_SIGNAL, signal.SIG_IGN)
     try:
         lock_exclusively(startup.lock)
     except AlreadyRunning:
