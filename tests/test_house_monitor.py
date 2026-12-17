@@ -2926,7 +2926,8 @@ def stub_monitor(monkeypatch):
             self.lock_held = None
             made.append(self)
 
-        async def run(self):
+        async def run(self, run_now=False):
+            self.run_now = run_now
             with open(self.state.lock_file, "a") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3300,3 +3301,64 @@ class TestCheckOption:
         failed = run()
         assert failed.returncode == 78
         assert "STATE_DIRECTORY" in failed.stderr
+
+
+class TestNowOption:
+    @pytest.mark.parametrize(
+        "argv, now",
+        [([], False), (["-n"], True), (["--now"], True), (["--n"], True)],
+    )
+    def test_main_hands_the_switch_to_the_monitor(self, service_env, stub_monitor, argv, now):
+        # "--n" works too: argparse takes it as the unambiguous prefix of --now.
+        assert _main.main(argv) == 0
+        (monitor,) = stub_monitor
+        assert monitor.run_now is now
+
+    @staticmethod
+    def _loop_events(hm, monkeypatch, run_now):
+        """Runs HouseMonitor.run() for two daily runs, everything around the
+        loop stubbed; returns what happened in order."""
+        events = []
+        monitor = _new_monitor(hm)
+
+        class _Session:
+            async def close(self):
+                events.append("closed")
+
+        async def _nothing(*args, **kwargs):
+            pass
+
+        async def _daily_run(scrapers):
+            events.append("run")
+            if events.count("run") == 2:
+                raise asyncio.CancelledError  # ends the endless loop
+            return []
+
+        def _seconds_until_daily_run():
+            events.append("wait")
+            return 12345.0
+
+        real_sleep = asyncio.sleep
+
+        async def _sleep(delay, *args, **kwargs):
+            if delay == 12345.0:
+                events.append("slept")
+            await real_sleep(0)
+
+        monkeypatch.setattr(monitor, "_new_session", lambda: _Session())
+        monkeypatch.setattr(monitor, "_load_db", _nothing)
+        monkeypatch.setattr(monitor, "_save_db", _nothing)
+        monkeypatch.setattr(monitor, "_end_of_day_check", _nothing)
+        monkeypatch.setattr(monitor, "_daily_run", _daily_run)
+        monkeypatch.setattr(monitor, "_seconds_until_daily_run", _seconds_until_daily_run)
+        monkeypatch.setattr(hm.asyncio, "sleep", _sleep)
+        asyncio.run(monitor.run(run_now=run_now))
+        return events
+
+    def test_without_it_every_run_waits_for_the_run_hour(self, hm, monkeypatch):
+        events = self._loop_events(hm, monkeypatch, run_now=False)
+        assert events == ["wait", "slept", "run", "wait", "slept", "run", "closed"]
+
+    def test_with_it_the_first_run_starts_at_once_then_the_schedule_holds(self, hm, monkeypatch):
+        events = self._loop_events(hm, monkeypatch, run_now=True)
+        assert events == ["run", "wait", "slept", "run", "closed"]

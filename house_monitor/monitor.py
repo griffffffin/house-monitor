@@ -789,7 +789,10 @@ class HouseMonitor:
             timeout=aiohttp.ClientTimeout(total=30),
         )
 
-    async def run(self):
+    async def run(self, run_now: bool = False):
+        """The monitoring loop: a daily run at DAILY_RUN_HOUR, forever.
+        `run_now` (main's -n/--now) starts the first run at once instead of
+        waiting for the run hour; the runs after it keep to the schedule."""
         log_notice("Monitor has started.")
 
         self.session = self._new_session()
@@ -823,10 +826,15 @@ class HouseMonitor:
         await self._load_db()
 
         try:
+            skip_wait = run_now
             while True:
-                wait = self._seconds_until_daily_run()
-                logging.info(f"Waiting {wait / 3600:.2f} hours until next run...")
-                await asyncio.sleep(wait)
+                if skip_wait:
+                    skip_wait = False
+                    logging.info("--now: the first run starts immediately.")
+                else:
+                    wait = self._seconds_until_daily_run()
+                    logging.info(f"Waiting {wait / 3600:.2f} hours until next run...")
+                    await asyncio.sleep(wait)
 
                 failed: List[Any] = []
                 try:

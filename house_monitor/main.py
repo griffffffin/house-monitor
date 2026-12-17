@@ -2,6 +2,7 @@
 lock and starts HouseMonitor.
 
     python3 -m house_monitor.main          # the monitor (the service's ExecStart)
+    python3 -m house_monitor.main --now    # the same, but the first run starts at once (-n)
     python3 -m house_monitor.main --check  # only the startup checks
 
 Exit codes: 0 — `--check` passed (the monitor itself never returns); 1 —
@@ -49,6 +50,15 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
             "no state written."
         ),
     )
+    parser.add_argument(
+        "-n",
+        "--now",
+        action="store_true",
+        help=(
+            "start the first run at once instead of waiting for the daily run hour; "
+            "the runs after it keep to the schedule"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -93,7 +103,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     monitor = HouseMonitor(startup.state, startup.email_config)
     try:
-        asyncio.run(monitor.run())
+        asyncio.run(monitor.run(run_now=args.now))
     except KeyboardInterrupt:
         print("\nMonitor stopped.")
     finally:
