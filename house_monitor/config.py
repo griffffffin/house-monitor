@@ -101,6 +101,15 @@ SKIP_NO_PERSIST = [
     "reserviert",
 ]
 
+# A new ad with this many pictures or fewer is held back: no email, not saved
+# as seen, looked at again on every run and reported once it has more
+# (HouseMonitor._check_pictures, pictures.py). An unknown count never holds
+# an ad back.
+FEW_PICTURES_MAX = 3
+# With more new ads than this at once (an empty seen-DB, a long outage) the
+# pictures are not counted at all: that would open hundreds of ad pages.
+FEW_PICTURES_MAX_ADS = 200
+
 # Cross-platform duplicate detection (HouseMonitor._titles_similar): a title
 # shorter than this (after normalization) only counts as "similar" on an exact
 # match, never as a substring. Generic one-word titles like "Mobilheim" or

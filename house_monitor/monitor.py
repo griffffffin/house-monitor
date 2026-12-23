@@ -10,7 +10,7 @@ import socket
 import sys
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiofiles
 import aiohttp
@@ -22,6 +22,8 @@ from .config import (
     DUPLICATE_LOOKBACK_DAYS,
     EUR_PRICE_FROM,
     EUR_PRICE_TO,
+    FEW_PICTURES_MAX,
+    FEW_PICTURES_MAX_ADS,
     HEALTH_MIN_CONSECUTIVE,
     INCOMPLETE_RETRY_DELAYS,
     LOG_FILE,
@@ -37,6 +39,7 @@ from .logging_setup import NOTICE, _fmt_count, log_notice
 # but stay reachable from here too (e.g. for tests) because HouseMonitor
 # itself doesn't use them — only the scrapers do.
 from .models import Listing, decode_utf8_or_latin1, parse_de_price  # noqa: F401
+from .pictures import picture_count
 from .scrapers import (
     AlleImmobilienScraper,
     BazarScraper,
@@ -146,6 +149,9 @@ class HouseMonitor:
         # The monitor's own errors today (kind -> detail), counted by the
         # end-of-day check into multi-day streaks (see health.py).
         self.today_errors: Dict[str, str] = {}
+        # Today's new ads held back for their few pictures, by id: a copy that
+        # only a same-day retry brings is held back with them.
+        self.held_back: Dict[str, Listing] = {}
         # Whether the last _scrape_and_notify() email went out.
         self.last_email_ok = True
         # The sources that only came through the same-day retry today —
@@ -219,6 +225,7 @@ class HouseMonitor:
                 d.pop("price_changed", None)
                 d.pop("old_price", None)
                 d.pop("location", None)
+                d.pop("pictures", None)
                 to_save[lid] = d
 
             # Atomic write: write to a temp file first, then rename it to the
@@ -339,10 +346,79 @@ class HouseMonitor:
             for postcode, street, title_words in SITE_BLACKLIST
         )
 
+    def _same_ad(self, listing: Listing, key: Optional[str], other: Listing) -> bool:
+        """Whether two listings are copies of one ad; `key` is the first one's
+        _object_key (a parameter, since it is compared with the whole DB)."""
+        # Robust layer: same underlying object id in the URL (price/title
+        # need not match — a shared 24-hex expose id is definitive).
+        if key and self._object_key(other) == key:
+            return True
+        return other.price == listing.price and self._titles_similar(other.title, listing.title)
+
+    async def _check_pictures(
+        self, all_listings: List[Listing], site_hidden: List[Listing]
+    ) -> Tuple[Set[str], Set[str]]:
+        """Ids of the new ads to hold back because they have only
+        FEW_PICTURES_MAX pictures or fewer, and ids of the copies to report
+        for the others.
+
+        The copies of one ad are judged together: one with enough pictures is
+        enough to report the ad (that copy goes out), and copies on sources we
+        can't count follow the ones we can. An ad without any known count is
+        neither held back nor preferred — it goes out as it always did."""
+        held: Set[str] = set()
+        preferred: Set[str] = set()
+        news = [
+            listing
+            for listing in all_listings
+            if listing.id not in self.seen
+            and not self._temporarily_skipped(listing.title)
+            and not self._title_blacklisted(listing.title)
+            and not self._at_blacklisted_site(listing)
+            and not self._already_seen_elsewhere(listing, also_check=site_hidden)
+        ]
+        if len(news) > FEW_PICTURES_MAX_ADS:
+            logging.warning(f"{len(news)} new ads at once: their pictures are not counted")
+            return held, preferred
+
+        fetched = {listing.id for listing in news}
+        earlier = [listing for id_, listing in self.held_back.items() if id_ not in fetched]
+        groups: List[List[Listing]] = []
+        for listing in news + earlier:
+            key = self._object_key(listing)
+            copies: List[Listing] = []
+            others: List[List[Listing]] = []
+            for group in groups:
+                if any(self._same_ad(listing, key, other) for other in group):
+                    copies.extend(group)
+                else:
+                    others.append(group)
+            groups = others + [copies + [listing]]
+
+        limit = asyncio.Semaphore(4)
+
+        async def check(group: List[Listing]) -> None:
+            async with limit:
+                for listing in group:
+                    listing.pictures = await picture_count(self.session, listing)
+                    if listing.pictures is not None and listing.pictures > FEW_PICTURES_MAX:
+                        preferred.add(listing.id)
+                        return
+            if any(listing.pictures is not None for listing in group):
+                held.update(listing.id for listing in group)
+
+        await asyncio.gather(*(check(group) for group in groups))
+        for listing in news:
+            if listing.id in held:
+                self.held_back[listing.id] = listing
+                count = "?" if listing.pictures is None else listing.pictures
+                logging.info(f"Few pictures ({count}), held back: {listing.title} ({listing.url})")
+        return held, preferred
+
     def _already_seen_elsewhere(
         self, listing: Listing, also_check: Optional[List[Listing]] = None
     ) -> bool:
-        cand_key = self._object_key(listing)
+        key = self._object_key(listing)
         cutoff = datetime.now() - timedelta(days=DUPLICATE_LOOKBACK_DAYS)
         # Check the persistent DB
         for existing in self.seen.values():
@@ -356,24 +432,14 @@ class HouseMonitor:
                     continue
             except (TypeError, ValueError):
                 pass
-            # Robust layer: same underlying object id in the URL (price/title
-            # need not match — a shared 24-hex expose id is definitive).
-            if cand_key and self._object_key(existing) == cand_key:
-                return True
-            if existing.price == listing.price and self._titles_similar(
-                existing.title, listing.title
-            ):
+            if self._same_ad(listing, key, existing):
                 return True
         # Also check listings already queued for notification in THIS run
         if also_check:
             for other in also_check:
                 if other.id == listing.id:
                     continue
-                if cand_key and self._object_key(other) == cand_key:
-                    return True
-                if other.price == listing.price and self._titles_similar(
-                    other.title, listing.title
-                ):
+                if self._same_ad(listing, key, other):
                     return True
         return False
 
@@ -488,8 +554,11 @@ class HouseMonitor:
         # A blacklisted site's ads on portals that show no address are caught
         # as duplicates of this run's copies that do (same title + price).
         site_hidden = [listing for listing in all_listings if self._at_blacklisted_site(listing)]
-        # Skipped for now, so not to be saved after the email either.
-        skipped_ids = set()
+        # Skipped for now, so not to be saved after the email either: they
+        # are looked at again on the next run.
+        skipped_ids, preferred_ids = await self._check_pictures(all_listings, site_hidden)
+        # Of an ad's copies the first one goes out, the others hide behind it.
+        all_listings.sort(key=lambda listing: listing.id not in preferred_ids)
 
         for listing in all_listings:
             # SKIP_NO_PERSIST: skip but do NOT write to the database —
@@ -503,6 +572,9 @@ class HouseMonitor:
                 if stored and self._temporarily_skipped(stored.title):
                     del self.seen[listing.id]
                     db_changed = True
+                continue
+
+            if listing.id in skipped_ids:
                 continue
 
             at_site = self._at_blacklisted_site(listing)
@@ -752,6 +824,7 @@ class HouseMonitor:
         failing at the end."""
         logging.info(f"Process memory at run start: {self._memory_snapshot()}")
         alerts = self._start_of_day()
+        self.held_back = {}
         log_notice("Searching...")
         failed = await self._scrape_and_notify(scrapers, alerts=alerts)
         if alerts and self.last_email_ok:

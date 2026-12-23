@@ -21,6 +21,9 @@ class Listing:
     # The card's address text (postcode, town, street) where the source shows
     # one — only read by the SITE_BLACKLIST check, not stored in the seen-DB.
     location: str = ""
+    # How many pictures the ad has, None = unknown (see pictures.py); not
+    # stored in the seen-DB either.
+    pictures: Optional[int] = None
 
 
 def parse_de_price(text: str) -> float:

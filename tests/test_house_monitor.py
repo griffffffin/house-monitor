@@ -38,6 +38,7 @@ from house_monitor import monitor as _hm_module
 from house_monitor import scrapers as _scrapers_module
 from house_monitor import startup as _startup
 from house_monitor.fetch import HTTPStatusError, fetch_bytes, fetch_text, post_text
+from house_monitor.pictures import PICTURE_COUNTERS
 
 
 @pytest.fixture(scope="session")
@@ -67,6 +68,7 @@ def _new_monitor(hm):
     monitor.today_errors = {}
     monitor.last_email_ok = True
     monitor.day_late = []
+    monitor.held_back = {}
     return monitor
 
 
@@ -1082,6 +1084,7 @@ class TestAlleImmobilienApiParsing:
                 "id": -1000003,
                 "title": "Musterhaus",
                 "slug": "Musterhaus",
+                "imageList": [{"imageFullUrl": "a.jpg"}, {"imageFullUrl": "b.jpg"}],
                 "postcode": None,
                 "place": "Anderswo",
                 "prices": {"sellPrice": "Preis auf Anfrage", "sellPriceNumeric": None},
@@ -1090,7 +1093,7 @@ class TestAlleImmobilienApiParsing:
         ],
     }
 
-    def test_extracts_id_title_url_price_location(self, hm):
+    def test_extracts_id_title_url_price_location_pictures(self, hm):
         cards = hm.AlleImmobilienScraper(session=None)._parse_items(self.DATA)
         assert cards == [
             (
@@ -1099,6 +1102,7 @@ class TestAlleImmobilienApiParsing:
                 "https://alleimmobilien.at/housing/Ferienhaus-am-Teich__-1000001",
                 28000.0,
                 "9999 Musterstadt, Musterweg",
+                None,  # no picture list in the item: unknown, not 0
             ),
             (
                 "alle_1000002",
@@ -1106,6 +1110,7 @@ class TestAlleImmobilienApiParsing:
                 "https://alleimmobilien.at/housing/Mobilheim-auf-Pachtgrund__1000002",
                 15000.0,
                 "8888 Nachbarort",
+                None,
             ),
             (
                 "alle_-1000003",
@@ -1113,6 +1118,7 @@ class TestAlleImmobilienApiParsing:
                 "https://alleimmobilien.at/housing/Musterhaus__-1000003",
                 0.0,  # "Preis auf Anfrage": dropped by fetch_listings
                 "Anderswo",
+                2,
             ),
         ]
 
@@ -3536,3 +3542,170 @@ class TestReservedListingsAreNotSaved:
         # Not reported a second time once free, unless its price changed.
         assert day(("bazar_1", "Haus am Wald", 30000.0), self.NEWS) == []
         assert day(("bazar_1", "Haus am Wald", 25000.0), self.NEWS) == ["Haus am Wald"]
+
+
+# ---------------------------------------------------------------------------
+# New ads with FEW_PICTURES_MAX (3) pictures or fewer are held back: no email,
+# not saved, reported once they have more.
+# ---------------------------------------------------------------------------
+
+
+def _willhaben_page(pictures):
+    images = [{"id": n} for n in range(pictures)]
+    advert = {"advertImageList": {"advertImage": images}}
+    data = json.dumps({"props": {"pageProps": {"advertDetails": advert}}})
+    return f'<html><script id="__NEXT_DATA__" type="application/json">{data}</script></html>'
+
+
+def _is24_page(pictures):
+    ids = [f"012.0012000001Test-1700000000-{n:032x}" for n in range(pictures)]
+    # Every picture is on the page in several sizes.
+    return "".join(f'<img src="/small?id={id_}"><img src="/big?id={id_}">' for id_ in ids)
+
+
+class TestPictureCounters:
+    @pytest.mark.parametrize("pictures", [0, 1, 3, 9])
+    def test_willhaben(self, pictures):
+        assert PICTURE_COUNTERS["willhaben.at"](_willhaben_page(pictures)) == pictures
+
+    @pytest.mark.parametrize("source", ["ImmoScout24", "immodirekt.at", "immobilien.net"])
+    def test_is24_family_counts_each_picture_once(self, source):
+        assert PICTURE_COUNTERS[source](_is24_page(2)) == 2
+
+    def test_wohnnet(self):
+        page = '<div aria-label="Bild 1 von 12"></div><div aria-label="Bild 2 von 12"></div>'
+        assert PICTURE_COUNTERS["wohnnet.at"](page) == 12
+
+    @pytest.mark.parametrize("source", sorted(PICTURE_COUNTERS))
+    def test_a_page_without_the_expected_markup_is_unknown_not_zero(self, source):
+        assert PICTURE_COUNTERS[source]("<html>redesigned</html>") is None
+
+    def test_every_countable_source_exists(self, hm):
+        assert set(PICTURE_COUNTERS) <= set(hm.SOURCE_DISPLAY_NAMES)
+
+
+class TestFewPicturesHeldBack:
+    TITLE = "Kleines Haus mit Garten in Musterdorf"
+    NEWS = ("bazar_9", "Altes Bauernhaus am Teich", 40000.0, "bazar.at")
+
+    @pytest.fixture
+    def day(self, hm, tmp_path):
+        """Runs one fetch with the given (id, title, price, source) ads;
+        `pages` maps an ad's id to its page (a str, a status or an exception).
+        Returns the ids of the ads whose link was emailed."""
+        monitor = _new_monitor(hm)
+        monitor.notifier = _StubNotifier()
+        monitor.data_file = str(tmp_path / "seen.json")
+        now = datetime.now().isoformat()
+
+        def run(*ads, pages=None, pictures=None):
+            run.opened = []
+
+            class Session:
+                def get(self, url, **kwargs):
+                    id_ = url.rsplit("/", 1)[1]
+                    run.opened.append(id_)
+                    page = (pages or {})[id_]
+                    if isinstance(page, Exception):
+                        return _RaisingContext(page)
+                    if isinstance(page, int):
+                        return _FakeResponse(status=page)
+                    return _FakeResponse(body=page)
+
+            monitor.session = Session()
+            listings = [
+                hm.Listing(id_, title, price, f"http://example.test/{id_}", source, now, now)
+                for id_, title, price, source in ads
+            ]
+            for listing in listings:
+                listing.pictures = (pictures or {}).get(listing.id)
+            monitor.notifier.sent.clear()
+            asyncio.run(monitor._scrape_and_notify([_OkScraper(listings)]))
+            bodies = "".join(body for _, body in monitor.notifier.sent)
+            return [ad[0] for ad in ads if f"http://example.test/{ad[0]}" in bodies]
+
+        run.monitor = monitor
+        return run
+
+    def _ad(self, id_, source, price=30000.0):
+        return (id_, self.TITLE, price, source)
+
+    @pytest.mark.parametrize("pictures, sent", [(0, []), (3, []), (4, ["wh_1"])])
+    def test_the_limit(self, day, pictures, sent):
+        pages = {"wh_1": _willhaben_page(pictures)}
+        assert day(self._ad("wh_1", "willhaben.at"), pages=pages) == sent
+        assert ("wh_1" in day.monitor.seen) == bool(sent)
+
+    def test_reported_once_it_has_more_pictures(self, day):
+        ad = self._ad("wh_1", "willhaben.at")
+        # Not even the save after an email with other news stores it.
+        assert day(ad, self.NEWS, pages={"wh_1": _willhaben_page(2)}) == ["bazar_9"]
+        assert "wh_1" not in day.monitor.seen
+        assert day(ad, self.NEWS, pages={"wh_1": _willhaben_page(2)}) == []
+        assert day(ad, self.NEWS, pages={"wh_1": _willhaben_page(7)}) == ["wh_1"]
+        assert day(ad, self.NEWS) == []
+        assert day.opened == []
+
+    def test_a_copy_we_cannot_count_follows_the_one_we_can(self, day):
+        ads = [self._ad("bazar_1", "bazar.at"), self._ad("wh_1", "willhaben.at")]
+        assert day(*ads, pages={"wh_1": _willhaben_page(2)}) == []
+        assert day.monitor.seen == {}
+        # With enough pictures the copy we could count goes out, not the first.
+        assert day(*ads, pages={"wh_1": _willhaben_page(5)}) == ["wh_1"]
+        assert set(day.monitor.seen) == {"bazar_1", "wh_1"}
+
+    def test_one_copy_with_enough_pictures_is_enough(self, day):
+        ads = [self._ad("wh_1", "willhaben.at"), self._ad("imd_1", "immodirekt.at")]
+        pages = {"wh_1": _willhaben_page(2), "imd_1": _is24_page(6)}
+        assert day(*ads, pages=pages) == ["imd_1"]
+        assert set(day.monitor.seen) == {"wh_1", "imd_1"}
+
+    @pytest.mark.parametrize("page", ["<html></html>", 403, asyncio.TimeoutError()])
+    def test_an_unknown_count_never_holds_back(self, day, page):
+        assert day(self._ad("wh_1", "willhaben.at"), pages={"wh_1": page}) == ["wh_1"]
+
+    def test_a_source_we_cannot_count_goes_out_as_before(self, day):
+        assert day(self._ad("bazar_1", "bazar.at")) == ["bazar_1"]
+        assert day.opened == []
+
+    def test_a_count_from_the_result_list_needs_no_request(self, day):
+        ad = self._ad("alle_1", "alleimmobilien.at")
+        assert day(ad, pictures={"alle_1": 3}) == []
+        assert day(ad, pictures={"alle_1": 4}) == ["alle_1"]
+        assert day.opened == []
+
+    def test_only_new_ads_are_opened(self, hm, day):
+        now = datetime.now().isoformat()
+        for id_, title in (("wh_1", self.TITLE), ("bazar_5", "Haus am Bach in Beispielort")):
+            day.monitor.seen[id_] = hm.Listing(id_, title, 30000.0, "http://x", "x", now, now)
+        ads = [
+            self._ad("wh_1", "willhaben.at", price=25000.0),  # known, cheaper now
+            ("wh_2", "Haus am Bach in Beispielort", 30000.0, "willhaben.at"),  # a known copy
+            ("wh_3", "RESERVIERT Haus am Hang", 31000.0, "willhaben.at"),
+            ("wh_4", "Weinkeller in Musterdorf", 32000.0, "willhaben.at"),
+        ]
+        assert day(*ads) == ["wh_1"]
+        assert day.opened == []
+
+    def test_a_copy_from_a_same_day_retry_stays_held_back(self, day):
+        pages = {"wh_1": _willhaben_page(2)}
+        assert day(self._ad("wh_1", "willhaben.at"), pages=pages) == []
+        assert day(self._ad("bazar_1", "bazar.at")) == []
+        assert day.monitor.seen == {}
+
+    def test_the_held_back_ads_are_forgotten_by_the_next_daily_run(self, hm, day, monkeypatch):
+        day.monitor.held_back = {"wh_1": "stale"}
+        monkeypatch.setattr(day.monitor, "_start_of_day", lambda: [])
+        asyncio.run(day.monitor._daily_run([_OkScraper([])]))
+        assert day.monitor.held_back == {}
+
+    def test_too_many_new_ads_are_not_opened_one_by_one(self, hm, day, monkeypatch):
+        monkeypatch.setattr(hm, "FEW_PICTURES_MAX_ADS", 1)
+        ads = [self._ad("wh_1", "willhaben.at"), self.NEWS]
+        assert day(*ads) == ["wh_1", "bazar_9"]
+        assert day.opened == []
+
+    def test_the_count_is_not_saved(self, day):
+        day(self._ad("wh_1", "willhaben.at"), pages={"wh_1": _willhaben_page(5)})
+        with open(day.monitor.data_file, encoding="utf-8") as f:
+            assert "pictures" not in json.load(f)["wh_1"]

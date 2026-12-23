@@ -73,7 +73,9 @@ class AlleImmobilienScraper:
             location = ", ".join(
                 part for part in (town, str(item.get("address") or "").strip()) if part
             )
-            results.append((f"alle_{raw_id}", title, url, price, location))
+            images = item.get("imageList")
+            pictures = len(images) if isinstance(images, list) else None
+            results.append((f"alle_{raw_id}", title, url, price, location, pictures))
         return results
 
     async def fetch_listings(self) -> List[Listing]:
@@ -102,7 +104,7 @@ class AlleImmobilienScraper:
             page_size = len(data.get("objects") or [])
             received += page_size
             new_on_page = 0
-            for listing_id, title, url, price, location in page_cards:
+            for listing_id, title, url, price, location, pictures in page_cards:
                 if listing_id in seen_ids:
                     continue
                 seen_ids.add(listing_id)
@@ -124,6 +126,7 @@ class AlleImmobilienScraper:
                         first_seen=now,
                         last_seen=now,
                         location=location,
+                        pictures=pictures,
                     )
                 )
             # Stop on a short page, at the site's own total, or on a page that

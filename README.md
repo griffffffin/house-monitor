@@ -16,6 +16,7 @@ It's grown into a small but genuinely useful piece of infrastructure: it's been 
 
 - Scrapes 19 independent, heterogeneous real-estate sites (plain server-rendered HTML, React/Next.js SSR JSON blobs, a Drupal Views table, a WordPress/Houzez theme, a JSON REST API, session-based pagination, and more) behind one common interface
 - Filters by price range and a configurable blacklist (e.g. holiday homes, reserved listings)
+- Holds back a new listing with three pictures or fewer until it has more
 - Detects both **new** listings and **price changes** on listings it's already seen
 - Cross-platform duplicate detection — the same house is often listed on more than one site; a fuzzy title+price match avoids emailing about it twice
 - Sends a single, grouped-by-source email summary instead of one email per listing
