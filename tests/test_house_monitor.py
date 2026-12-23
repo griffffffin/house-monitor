@@ -69,6 +69,7 @@ def _new_monitor(hm):
     monitor.last_email_ok = True
     monitor.day_late = []
     monitor.held_back = {}
+    monitor.recheck_known = False
     return monitor
 
 
@@ -3572,6 +3573,10 @@ class TestPictureCounters:
     def test_is24_family_counts_each_picture_once(self, source):
         assert PICTURE_COUNTERS[source](_is24_page(2)) == 2
 
+    def test_is24_family_counts_the_older_ids_without_a_number(self):
+        page = "".join(f'<img src="/x?id=012.0012000001Test-{n:032x}">' for n in range(5))
+        assert PICTURE_COUNTERS["ImmoScout24"](page) == 5
+
     def test_wohnnet(self):
         page = '<div aria-label="Bild 1 von 12"></div><div aria-label="Bild 2 von 12"></div>'
         assert PICTURE_COUNTERS["wohnnet.at"](page) == 12
@@ -3699,13 +3704,111 @@ class TestFewPicturesHeldBack:
         asyncio.run(day.monitor._daily_run([_OkScraper([])]))
         assert day.monitor.held_back == {}
 
-    def test_too_many_new_ads_are_not_opened_one_by_one(self, hm, day, monkeypatch):
-        monkeypatch.setattr(hm, "FEW_PICTURES_MAX_ADS", 1)
-        ads = [self._ad("wh_1", "willhaben.at"), self.NEWS]
-        assert day(*ads) == ["wh_1", "bazar_9"]
-        assert day.opened == []
-
     def test_the_count_is_not_saved(self, day):
         day(self._ad("wh_1", "willhaben.at"), pages={"wh_1": _willhaben_page(5)})
         with open(day.monitor.data_file, encoding="utf-8") as f:
             assert "pictures" not in json.load(f)["wh_1"]
+
+    def _know(self, hm, day, *ads):
+        now = datetime.now().isoformat()
+        for id_, title, price, source in ads:
+            url = f"http://example.test/{id_}"
+            day.monitor.seen[id_] = hm.Listing(id_, title, price, url, source, now, now)
+
+    def test_known_ads_with_few_pictures_are_forgotten(self, hm, day):
+        few = self._ad("wh_1", "willhaben.at")
+        few_copy = self._ad("bazar_1", "bazar.at")
+        enough = ("wh_2", "Haus am Bach in Beispielort", 31000.0, "willhaben.at")
+        unknown = ("wh_3", "Haus am Hang in Beispielort", 32000.0, "willhaben.at")
+        uncountable = ("bazar_4", "Haus am Berg in Beispielort", 33000.0, "bazar.at")
+        same_title_other_price = self._ad("gg_5", "goldgrube.at", price=39000.0)
+        online = [few, few_copy, enough, unknown, uncountable, same_title_other_price]
+        # A copy no longer online would hide the ad as a duplicate later.
+        self._know(hm, day, *online, self._ad("dibeo_1", "dibeo.at"))
+        pages = {"wh_1": _willhaben_page(3), "wh_2": _willhaben_page(4), "wh_3": 403}
+
+        day.monitor.recheck_known = True
+        assert day(*online, pages=pages) == []
+        assert set(day.monitor.seen) == {"wh_2", "wh_3", "bazar_4", "gg_5"}
+        with open(day.monitor.data_file, encoding="utf-8") as f:
+            assert set(json.load(f)) == {"wh_2", "wh_3", "bazar_4", "gg_5"}
+
+        day.monitor.recheck_known = False
+        assert day(*online, pages=pages) == []
+        assert day(*online, pages={"wh_1": _willhaben_page(8)}) == ["wh_1"]
+
+    def test_a_known_copy_with_enough_pictures_keeps_the_ad(self, hm, day):
+        ads = [self._ad("wh_1", "willhaben.at"), self._ad("imd_1", "immodirekt.at")]
+        self._know(hm, day, *ads)
+        day.monitor.recheck_known = True
+        assert day(*ads, pages={"wh_1": _willhaben_page(2), "imd_1": _is24_page(6)}) == []
+        assert set(day.monitor.seen) == {"wh_1", "imd_1"}
+
+    def test_a_known_copy_sharing_only_the_object_id_is_forgotten_too(self, hm, day):
+        few = self._ad("wh_1", "willhaben.at")
+        self._know(hm, day, few, ("imd_1", "Ganz anderer Titel", 35000.0, "immodirekt.at"))
+        day.monitor.seen["imd_1"].url = "http://example.test/" + "a1" * 12
+        listing = day.monitor.seen["wh_1"]
+        listing.url, listing.pictures = "http://other.test/" + "a1" * 12, 2
+        asyncio.run(day.monitor._forget_known_with_few_pictures([listing]))
+        assert day.monitor.seen == {}
+
+    def test_a_known_ad_is_forgotten_even_if_its_price_changed(self, hm, day):
+        self._know(hm, day, self._ad("wh_1", "willhaben.at"))
+        day.monitor.recheck_known = True
+        cheaper = self._ad("wh_1", "willhaben.at", price=25000.0)
+        assert day(cheaper, pages={"wh_1": _willhaben_page(2)}) == []
+        assert day.monitor.seen == {}
+
+    def test_forgetting_is_saved_even_if_the_email_fails(self, hm, day, monkeypatch):
+        ad = self._ad("wh_1", "willhaben.at")
+        self._know(hm, day, ad)
+        day.monitor.recheck_known = True
+
+        async def fail(subject, body):
+            return False
+
+        monkeypatch.setattr(day.monitor.notifier, "send", fail)
+        day(ad, self.NEWS, pages={"wh_1": _willhaben_page(2)})
+        with open(day.monitor.data_file, encoding="utf-8") as f:
+            assert json.load(f) == {}
+
+    def test_copies_sharing_only_the_object_id_are_judged_together(self, hm, day):
+        now = datetime.now().isoformat()
+        url = "http://example.test/" + "a1" * 12
+        few = hm.Listing("imd_1", self.TITLE, 30000.0, url, "immodirekt.at", now, now)
+        more = hm.Listing("inet_1", "Anderer Titel", 31000.0, url, "immobilien.net", now, now)
+        few.pictures, more.pictures = 2, 6
+        judged = asyncio.run(day.monitor._judge_pictures([few, more]))
+        assert judged == (set(), {"inet_1"})
+
+    def test_known_ads_hidden_anyway_are_not_opened(self, hm, day):
+        ads = [
+            ("wh_1", "Weinkeller in Musterdorf", 32000.0, "willhaben.at"),
+            ("wh_2", "RESERVIERT Haus am Hang", 31000.0, "willhaben.at"),
+        ]
+        self._know(hm, day, *ads)
+        day.monitor.recheck_known = True
+        assert day(*ads) == []
+        assert day.opened == []
+        assert "wh_1" in day.monitor.seen
+
+    def test_known_ads_are_checked_once_when_every_source_came_through(
+        self, hm, day, state_file, monkeypatch
+    ):
+        monkeypatch.setattr(hm, "INCOMPLETE_RETRY_DELAYS", ())
+        monitor = day.monitor
+        monitor.health_state_file = str(state_file)
+        checked = []
+
+        async def forget(listings):
+            checked.append(len(listings))
+            return False
+
+        monkeypatch.setattr(monitor, "_forget_known_with_few_pictures", forget)
+        failing = _OkScraper([])
+        failing.incomplete = True
+        for scraper, runs in ((failing, 1), (_OkScraper([]), 2), (_OkScraper([]), 2)):
+            asyncio.run(monitor._daily_run([scraper]))
+            assert len(checked) == runs
+            assert monitor.recheck_known is False

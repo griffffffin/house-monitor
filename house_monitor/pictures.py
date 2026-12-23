@@ -28,8 +28,9 @@ def _count_willhaben(html_text: str) -> Optional[int]:
 
 def _count_is24_family(html_text: str) -> Optional[int]:
     """ImmoScout24, Immodirekt and Immobilien.net serve the same uploads: each
-    picture has its own id, repeated on the page for every size."""
-    ids = set(re.findall(r"012\.[0-9A-Za-z]+-\d+-[0-9a-f]{32}", html_text))
+    picture has its own id, repeated on the page for every size. Older uploads
+    have no number in the middle."""
+    ids = set(re.findall(r"012\.[0-9A-Za-z]+-(?:\d+-)?[0-9a-f]{32}", html_text))
     return len(ids) or None
 
 

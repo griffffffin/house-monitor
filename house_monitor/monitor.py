@@ -23,7 +23,6 @@ from .config import (
     EUR_PRICE_FROM,
     EUR_PRICE_TO,
     FEW_PICTURES_MAX,
-    FEW_PICTURES_MAX_ADS,
     HEALTH_MIN_CONSECUTIVE,
     INCOMPLETE_RETRY_DELAYS,
     LOG_FILE,
@@ -152,6 +151,8 @@ class HouseMonitor:
         # Today's new ads held back for their few pictures, by id: a copy that
         # only a same-day retry brings is held back with them.
         self.held_back: Dict[str, Listing] = {}
+        # Whether this fetch also counts the pictures of the known ads.
+        self.recheck_known = False
         # Whether the last _scrape_and_notify() email went out.
         self.last_email_ok = True
         # The sources that only came through the same-day retry today —
@@ -353,67 +354,114 @@ class HouseMonitor:
         # need not match — a shared 24-hex expose id is definitive).
         if key and self._object_key(other) == key:
             return True
-        return other.price == listing.price and self._titles_similar(other.title, listing.title)
+        return self._same_offer(listing, other)
 
-    async def _check_pictures(
-        self, all_listings: List[Listing], site_hidden: List[Listing]
-    ) -> Tuple[Set[str], Set[str]]:
-        """Ids of the new ads to hold back because they have only
-        FEW_PICTURES_MAX pictures or fewer, and ids of the copies to report
-        for the others.
+    def _same_offer(self, a: Listing, b: Listing) -> bool:
+        return a.price == b.price and self._titles_similar(a.title, b.title)
+
+    async def _judge_pictures(self, listings: List[Listing]) -> Tuple[Set[str], Set[str]]:
+        """Ids of the listings whose ad has only FEW_PICTURES_MAX pictures or
+        fewer, and for the other ads the id of a copy that has more.
 
         The copies of one ad are judged together: one with enough pictures is
-        enough to report the ad (that copy goes out), and copies on sources we
-        can't count follow the ones we can. An ad without any known count is
-        neither held back nor preferred — it goes out as it always did."""
-        held: Set[str] = set()
-        preferred: Set[str] = set()
-        news = [
-            listing
-            for listing in all_listings
-            if listing.id not in self.seen
-            and not self._temporarily_skipped(listing.title)
-            and not self._title_blacklisted(listing.title)
-            and not self._at_blacklisted_site(listing)
-            and not self._already_seen_elsewhere(listing, also_check=site_hidden)
-        ]
-        if len(news) > FEW_PICTURES_MAX_ADS:
-            logging.warning(f"{len(news)} new ads at once: their pictures are not counted")
-            return held, preferred
-
-        fetched = {listing.id for listing in news}
-        earlier = [listing for id_, listing in self.held_back.items() if id_ not in fetched]
+        enough, and copies on sources we can't count follow the ones we can.
+        An ad without any known count is in neither set."""
+        keys = {listing.id: self._object_key(listing) for listing in listings}
         groups: List[List[Listing]] = []
-        for listing in news + earlier:
-            key = self._object_key(listing)
+        for listing in listings:
+            key = keys[listing.id]
             copies: List[Listing] = []
             others: List[List[Listing]] = []
             for group in groups:
-                if any(self._same_ad(listing, key, other) for other in group):
+                if any(
+                    (key and keys[other.id] == key) or self._same_offer(listing, other)
+                    for other in group
+                ):
                     copies.extend(group)
                 else:
                     others.append(group)
             groups = others + [copies + [listing]]
 
+        few: Set[str] = set()
+        enough: Set[str] = set()
         limit = asyncio.Semaphore(4)
 
-        async def check(group: List[Listing]) -> None:
+        async def judge(group: List[Listing]) -> None:
             async with limit:
                 for listing in group:
                     listing.pictures = await picture_count(self.session, listing)
                     if listing.pictures is not None and listing.pictures > FEW_PICTURES_MAX:
-                        preferred.add(listing.id)
+                        enough.add(listing.id)
                         return
             if any(listing.pictures is not None for listing in group):
-                held.update(listing.id for listing in group)
+                few.update(listing.id for listing in group)
 
-        await asyncio.gather(*(check(group) for group in groups))
+        await asyncio.gather(*(judge(group) for group in groups))
+        return few, enough
+
+    def _hidden_anyway(self, listing: Listing) -> bool:
+        """Whether the ad is skipped whatever its pictures: reserved or blacklisted."""
+        return (
+            self._temporarily_skipped(listing.title)
+            or self._title_blacklisted(listing.title)
+            or self._at_blacklisted_site(listing)
+        )
+
+    async def _check_pictures(
+        self, all_listings: List[Listing], site_hidden: List[Listing]
+    ) -> Tuple[Set[str], Set[str]]:
+        """_judge_pictures for the new ads: the ids to hold back, and the ids
+        of the copies to report for the others. An ad in neither goes out as
+        it always did."""
+        news = [
+            listing
+            for listing in all_listings
+            if listing.id not in self.seen
+            and not self._hidden_anyway(listing)
+            and not self._already_seen_elsewhere(listing, also_check=site_hidden)
+        ]
+        fetched = {listing.id for listing in news}
+        earlier = [listing for id_, listing in self.held_back.items() if id_ not in fetched]
+        held, preferred = await self._judge_pictures(news + earlier)
         for listing in news:
             if listing.id in held:
                 self.held_back[listing.id] = listing
                 count = "?" if listing.pictures is None else listing.pictures
                 logging.info(f"Few pictures ({count}), held back: {listing.title} ({listing.url})")
         return held, preferred
+
+    async def _forget_known_with_few_pictures(self, all_listings: List[Listing]) -> bool:
+        """Once, for the ads saved as seen before FEW_PICTURES_MAX existed:
+        drop the ones still online with too few pictures from the seen-DB, so
+        they are held back and reported like new ones. Entries of their copies
+        go too, online or not — they would hide the ad as a duplicate."""
+        known = [
+            listing
+            for listing in all_listings
+            if listing.id in self.seen and not self._hidden_anyway(listing)
+        ]
+        few, _ = await self._judge_pictures(known)
+        by_price: Dict[float, List[Listing]] = {}
+        keys = set()
+        for listing in known:
+            if listing.id in few:
+                by_price.setdefault(listing.price, []).append(listing)
+                keys.add(self._object_key(listing))
+        keys.discard(None)
+        forgotten = [
+            entry
+            for entry in self.seen.values()
+            if entry.id in few
+            or self._object_key(entry) in keys
+            or any(self._same_offer(entry, listing) for listing in by_price.get(entry.price, []))
+        ]
+        for entry in forgotten:
+            del self.seen[entry.id]
+        log_notice(
+            f"Known ads with {FEW_PICTURES_MAX} pictures or fewer: "
+            f"{len(forgotten)} entries dropped from the database."
+        )
+        return bool(forgotten)
 
     def _already_seen_elsewhere(
         self, listing: Listing, also_check: Optional[List[Listing]] = None
@@ -554,6 +602,8 @@ class HouseMonitor:
         # A blacklisted site's ads on portals that show no address are caught
         # as duplicates of this run's copies that do (same title + price).
         site_hidden = [listing for listing in all_listings if self._at_blacklisted_site(listing)]
+        if self.recheck_known and await self._forget_known_with_few_pictures(all_listings):
+            db_changed = True
         # Skipped for now, so not to be saved after the email either: they
         # are looked at again on the next run.
         skipped_ids, preferred_ids = await self._check_pictures(all_listings, site_hidden)
@@ -819,6 +869,19 @@ class HouseMonitor:
         except Exception as e:
             return f"unavailable ({type(e).__name__})"
 
+    def _known_pictures_due(self) -> bool:
+        """Whether _forget_known_with_few_pictures is still to be done: it
+        runs once, on the first daily run where every source came through."""
+        return "known_pictures_checked" not in health.load_state(self.health_state_file)
+
+    def _known_pictures_done(self) -> None:
+        try:
+            state = health.load_state(self.health_state_file)
+            state["known_pictures_checked"] = date.today().isoformat()
+            health.save_state(self.health_state_file, state)
+        except Exception as e:
+            logging.error(f"Could not save the state: {e}", exc_info=True)
+
     async def _daily_run(self, scrapers: List[Any]) -> List[Any]:
         """The daily run with its same-day retries; returns the sources still
         failing at the end."""
@@ -826,7 +889,11 @@ class HouseMonitor:
         alerts = self._start_of_day()
         self.held_back = {}
         log_notice("Searching...")
+        self.recheck_known = self._known_pictures_due()
         failed = await self._scrape_and_notify(scrapers, alerts=alerts)
+        if self.recheck_known and not failed:
+            self._known_pictures_done()
+        self.recheck_known = False
         if alerts and self.last_email_ok:
             self._clear_reported_alerts()
         failed_at_start = list(failed)
