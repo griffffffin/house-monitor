@@ -3479,3 +3479,60 @@ class TestRunNowScript:
         assert result.returncode == 1
         assert calls == []
         assert "not running" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Listings skipped for now (SKIP_NO_PERSIST, "reserviert") never reach the
+# seen-DB: until 2026-12-23 the save after an email stored them too, so they
+# stayed silent once they were free again.
+# ---------------------------------------------------------------------------
+
+
+class TestReservedListingsAreNotSaved:
+    @pytest.fixture
+    def day(self, hm, tmp_path):
+        """Runs one day with the given (id, title, price) ads; returns the
+        titles the monitor emailed."""
+        monitor = _new_monitor(hm)
+        monitor.notifier = _StubNotifier()
+        monitor.data_file = str(tmp_path / "seen.json")
+        now = datetime.now().isoformat()
+
+        def run(*ads):
+            listings = [
+                hm.Listing(id_, title, price, f"http://example.test/{id_}", "bazar.at", now, now)
+                for id_, title, price in ads
+            ]
+            monitor.notifier.sent.clear()
+            asyncio.run(monitor._scrape_and_notify([_OkScraper(listings)]))
+            bodies = "".join(body for _, body in monitor.notifier.sent)
+            return [title for _, title, _ in ads if title in bodies]
+
+        run.monitor = monitor
+        return run
+
+    NEWS = ("bazar_2", "Kleines Bauernhaus mit Garten", 40000.0)
+
+    def test_reported_once_free_even_after_a_day_with_other_news(self, day):
+        assert day(("bazar_1", "RESERVIERT Haus am Wald", 30000.0), self.NEWS) == [self.NEWS[1]]
+        assert "bazar_1" not in day.monitor.seen
+        assert day(("bazar_1", "Haus am Wald", 30000.0), self.NEWS) == ["Haus am Wald"]
+
+    def test_an_entry_saved_by_the_old_bug_is_dropped(self, hm, day):
+        now = datetime.now().isoformat()
+        day.monitor.seen["bazar_1"] = hm.Listing(
+            "bazar_1", "RESERVIERT Haus am Wald", 30000.0, "http://x", "bazar.at", now, now
+        )
+        assert day(("bazar_1", "RESERVIERT Haus am Wald", 30000.0)) == []
+        assert day(("bazar_1", "Haus am Wald", 30000.0)) == ["Haus am Wald"]
+
+    def test_an_ad_known_from_before_keeps_its_own_entry(self, day):
+        assert day(("bazar_1", "Haus am Wald", 30000.0)) == ["Haus am Wald"]
+        day.monitor.seen["bazar_1"].last_seen = "2026-12-01T15:00:00"
+        day(("bazar_1", "RESERVIERT Haus am Wald", 25000.0), self.NEWS)
+        entry = day.monitor.seen["bazar_1"]
+        assert (entry.title, entry.price) == ("Haus am Wald", 30000.0)
+        assert entry.last_seen > "2026-12-01T15:00:00"
+        # Not reported a second time once free, unless its price changed.
+        assert day(("bazar_1", "Haus am Wald", 30000.0), self.NEWS) == []
+        assert day(("bazar_1", "Haus am Wald", 25000.0), self.NEWS) == ["Haus am Wald"]

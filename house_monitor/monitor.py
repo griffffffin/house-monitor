@@ -316,6 +316,12 @@ class HouseMonitor:
             for word, exceptions in BLACKLIST_UNLESS
         )
 
+    @staticmethod
+    def _temporarily_skipped(title: str) -> bool:
+        """Whether the title names a SKIP_NO_PERSIST word ("reserviert")."""
+        title_lower = title.lower()
+        return any(word.lower() in title_lower for word in SKIP_NO_PERSIST)
+
     def _at_blacklisted_site(self, listing: Listing) -> bool:
         """Whether the card's address names a SITE_BLACKLIST site: its
         postcode as a whole number and its street, case-insensitively (an
@@ -482,14 +488,21 @@ class HouseMonitor:
         # A blacklisted site's ads on portals that show no address are caught
         # as duplicates of this run's copies that do (same title + price).
         site_hidden = [listing for listing in all_listings if self._at_blacklisted_site(listing)]
+        # Skipped for now, so not to be saved after the email either.
+        skipped_ids = set()
 
         for listing in all_listings:
-            title_lower = listing.title.lower()
-
             # SKIP_NO_PERSIST: skip but do NOT write to the database —
             # if the "reserved" status changes, we'll notify on the next run.
-            if any(word.lower() in title_lower for word in SKIP_NO_PERSIST):
+            if self._temporarily_skipped(listing.title):
                 logging.info(f"Temporary skip (no-persist): {listing.title}")
+                skipped_ids.add(listing.id)
+                # Until 2026-12-23 the save after an email stored these too:
+                # drop such an entry, or the ad would stay silent once free.
+                stored = self.seen.get(listing.id)
+                if stored and self._temporarily_skipped(stored.title):
+                    del self.seen[listing.id]
+                    db_changed = True
                 continue
 
             at_site = self._at_blacklisted_site(listing)
@@ -564,6 +577,12 @@ class HouseMonitor:
                 log_notice("Email sent. Updating database.")
                 now_ts = datetime.now().isoformat()
                 for listing in all_listings:
+                    if listing.id in skipped_ids:
+                        # Still online, but an entry from before keeps its
+                        # own title and price.
+                        if listing.id in self.seen:
+                            self.seen[listing.id].last_seen = now_ts
+                        continue
                     listing.last_seen = now_ts
                     if listing.id in self.seen:
                         # Preserve original first_seen
